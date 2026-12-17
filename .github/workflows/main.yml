@@ -1,0 +1,138 @@
+name: Build APK
+
+on:
+  push:
+    branches-ignore: [apk]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Prepare web files
+        run: |
+          echo "Files in repo:"
+          find . -type f -not -path "./.git/*" -not -path "./node_modules/*" | head -50
+          find_html() {
+            find "$1" -type f -iname "*.html" -not -path "*/.git/*" -not -path "*/node_modules/*" -not -path "*/android/*" -not -path "./www/*" -not -path "*/__MACOSX/*" | head -1
+          }
+          SRC=$(find_html .)
+          if [ -z "$SRC" ]; then
+            echo "No .html found. Trying to unzip .zip files..."
+            mkdir -p /tmp/unz
+            i=0
+            find . -type f -iname "*.zip" -not -path "./.git/*" -not -path "./node_modules/*" | while read -r z; do
+              i=$((i+1)); mkdir -p "/tmp/unz/$i"; unzip -o -q "$z" -d "/tmp/unz/$i" || true
+            done
+            SRC=$(find_html /tmp/unz)
+          fi
+          if [ -z "$SRC" ] && [ -f www/index.html ]; then SRC=www/index.html; fi
+          if [ -z "$SRC" ]; then echo "ERROR: no .html file (or zip containing one) found in repository"; exit 1; fi
+          echo "Using: $SRC"
+          mkdir -p /tmp/webtmp
+          cp "$SRC" /tmp/webtmp/index.html
+          rm -rf www
+          mkdir -p www
+          cp /tmp/webtmp/index.html www/index.html
+
+      - name: Create Capacitor project files
+        run: |
+          rm -f package.json package-lock.json capacitor.config.json
+          echo "{\"name\":\"hsc-flashcard\",\"version\":\"1.0.0\",\"private\":true}" > package.json
+          npm install --no-audit --no-fund --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @capacitor/share@6
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.hsc.flashcard",
+            "appName": "HSC Flashcard",
+            "webDir": "www"
+          }
+          EOF
+
+      - name: Add OCR engine (Bengali + English)
+        run: |
+          npm install --no-audit --no-fund --legacy-peer-deps tesseract.js@5 tesseract.js-core@5 @tesseract.js-data/ben @tesseract.js-data/eng
+          mkdir -p www/ocr/core www/ocr/lang
+          cp node_modules/tesseract.js/dist/tesseract.min.js www/ocr/tesseract.min.js
+          cp node_modules/tesseract.js/dist/worker.min.js www/ocr/worker.min.js
+          cp node_modules/tesseract.js-core/tesseract-core*.js www/ocr/core/
+          cp node_modules/tesseract.js-core/tesseract-core*.wasm www/ocr/core/ 2>/dev/null || true
+          for L in ben eng; do
+            F=$(find node_modules/@tesseract.js-data/$L -name "$L.traineddata.gz" | grep best_int | head -1)
+            if [ -z "$F" ]; then F=$(find node_modules/@tesseract.js-data/$L -name "$L.traineddata.gz" | head -1); fi
+            if [ -z "$F" ]; then
+              echo "Package file not found, downloading $L from CDN"
+              curl -fsSL -o www/ocr/lang/$L.traineddata.gz "https://cdn.jsdelivr.net/npm/@tesseract.js-data/$L/4.0.0_best_int/$L.traineddata.gz"
+            else
+              cp "$F" www/ocr/lang/$L.traineddata.gz
+            fi
+          done
+          echo "OCR files:"
+          find www/ocr -type f -exec ls -la {} \;
+          for f in www/ocr/tesseract.min.js www/ocr/worker.min.js www/ocr/lang/ben.traineddata.gz www/ocr/lang/eng.traineddata.gz; do
+            test -s "$f" || (echo "MISSING: $f" && exit 1)
+          done
+
+      - name: Add Android platform
+        run: |
+          npx cap add android
+          npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HSC-Flashcard-APK
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Save APK in apk branch
+        continue-on-error: true
+        run: |
+          mkdir -p /tmp/apkout
+          cp android/app/build/outputs/apk/debug/app-debug.apk /tmp/apkout/HSC-Flashcard.apk
+          cd /tmp/apkout
+          git init -b apk
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add HSC-Flashcard.apk
+          git commit -m "APK build ${{ github.run_number }}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push -f origin apk
+          {
+            echo "## APK ready"
+            echo ""
+            echo "Download: https://github.com/${{ github.repository }}/raw/apk/HSC-Flashcard.apk"
+            echo ""
+            echo "Or open branch **apk** and tap HSC-Flashcard.apk, then Download."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish APK to Releases
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: HSC Flashcard APK ${{ github.run_number }}
+          files: android/app/build/outputs/apk/debug/*.apk
