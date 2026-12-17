@@ -84,11 +84,16 @@ jobs:
               cp "$F" www/ocr/lang/$L.traineddata.gz
             fi
           done
+          gunzip -f www/ocr/lang/ben.traineddata.gz www/ocr/lang/eng.traineddata.gz
+          echo "tesseract.js version:"
+          node -p "require('./node_modules/tesseract.js/package.json').version + ' / core ' + require('./node_modules/tesseract.js-core/package.json').version"
           echo "OCR files:"
           find www/ocr -type f -exec ls -la {} \;
-          for f in www/ocr/tesseract.min.js www/ocr/worker.min.js www/ocr/lang/ben.traineddata.gz www/ocr/lang/eng.traineddata.gz; do
+          for f in www/ocr/tesseract.min.js www/ocr/worker.min.js www/ocr/lang/ben.traineddata www/ocr/lang/eng.traineddata; do
             test -s "$f" || (echo "MISSING: $f" && exit 1)
           done
+          test "$(stat -c %s www/ocr/lang/ben.traineddata)" -gt 100000 || (echo "ben.traineddata too small" && exit 1)
+          ls www/ocr/core | grep -q "wasm.js" || (echo "MISSING: core wasm.js" && exit 1)
 
       - name: Add Android platform
         run: |
